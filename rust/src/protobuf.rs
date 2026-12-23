@@ -53,6 +53,10 @@ impl<'a> Decoder<'a> {
         self.pos >= self.bytes.len()
     }
 
+    pub(crate) fn position(&self) -> usize {
+        self.pos
+    }
+
     /// Read a varint. Protobuf varints are at most 10 bytes and fit in 64 bits.
     pub(crate) fn read_varint(&mut self) -> Result<u64> {
         let mut value = 0u64;

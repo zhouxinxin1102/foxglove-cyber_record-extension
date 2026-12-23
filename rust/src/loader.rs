@@ -12,7 +12,7 @@ use foxglove_data_loader::{
     MessageIteratorArgs, Problem, reader,
 };
 
-use crate::descriptor::proto_desc_to_file_descriptor_set;
+use crate::descriptor::{has_repeated_bytes, proto_desc_to_file_descriptor_set};
 use crate::record::{self, ChunkInfo, RawMessage, RecordInfo};
 
 const MESSAGE_ENCODING: &str = "protobuf";
@@ -153,16 +153,17 @@ impl DataLoader for CyberRecordLoader {
             ));
         }
 
-        let channels: Vec<ChannelDef> = merged.into_values().collect();
-        let without_descriptor = channels
-            .iter()
-            .filter(|channel| !channel.has_descriptor)
-            .count();
-        if without_descriptor > 0 {
-            warnings.push(format!(
-                "{without_descriptor} channel(s) do not contain a usable protobuf descriptor; their raw bytes will still be available, but Foxglove may not decode them"
-            ));
-        }
+        let channels: Vec<ChannelDef> = merged.into_values().filter(|channel| {
+            if !channel.has_descriptor || channel.message_type.is_empty() {
+                warnings.push(format!("Skipping channel {}: missing protobuf schema or message type", channel.name));
+                false
+            } else if has_repeated_bytes(&channel.fds) {
+                warnings.push(format!("Skipping channel {}: unsupported repeated bytes field", channel.name));
+                false
+            } else {
+                true
+            }
+        }).collect();
         if channels.is_empty() {
             warnings.push("No channels were found in the recording".to_string());
         }
@@ -181,7 +182,6 @@ impl DataLoader for CyberRecordLoader {
 
         for (index, channel) in channels.iter().enumerate() {
             let channel_id = (index + 1) as u16;
-            if channel.has_descriptor && !channel.message_type.is_empty() {
                 let schema = foxglove::Schema::new(
                     channel.message_type.clone(),
                     SCHEMA_ENCODING,
@@ -194,14 +194,7 @@ impl DataLoader for CyberRecordLoader {
                     .add_channel_with_id(channel_id, &channel.name)
                     .ok_or_else(|| anyhow!("Duplicate Foxglove channel id {channel_id}"))?;
                 linked_channel.message_count(channel.message_count);
-            } else {
-                let linked_channel = builder
-                    .add_channel_with_id(channel_id, &channel.name)
-                    .ok_or_else(|| anyhow!("Duplicate Foxglove channel id {channel_id}"))?;
-                linked_channel
-                    .message_encoding(MESSAGE_ENCODING)
-                    .message_count(channel.message_count);
-            }
+
         }
 
         for warning in warnings {
