@@ -32,14 +32,77 @@ pub fn proto_desc_to_file_descriptor_set(input: &[u8]) -> Vec<u8> {
     let mut files: Vec<&[u8]> = Vec::new();
     collect_descriptors(input, &mut files, 0);
 
+    let files = normalize_files(files);
     let mut out = Vec::new();
     for file in files {
         // FileDescriptorSet { repeated FileDescriptorProto file = 1; }
         out.push((1 << 3) | WIRE_LEN);
         write_varint(file.len() as u64, &mut out);
-        out.extend_from_slice(file);
+        out.extend_from_slice(&file);
     }
     out
+}
+
+// Keep the first definition for duplicate file names. For files that differ
+// only in their path, rewrite imports to the retained path.
+fn normalize_files(files: Vec<&[u8]>) -> Vec<Vec<u8>> {
+    use std::collections::BTreeMap;
+    let mut names = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+    let mut signatures = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+    let mut retained = Vec::new();
+    for file in files {
+        let Some((name, signature)) = file_identity(file) else {
+            retained.push(file);
+            continue;
+        };
+        if names.contains_key(&name) {
+            continue;
+        }
+        if let Some(canonical) = signatures.get(&signature) {
+            names.insert(name, canonical.clone());
+        } else {
+            signatures.insert(signature, name.clone());
+            names.insert(name.clone(), name);
+            retained.push(file);
+        }
+    }
+    retained.into_iter().map(|file| {
+        let mut decoder = Decoder::new(file);
+        let mut output = Vec::new();
+        // Re-encode tags and length-delimited fields; preserve other fields
+        // verbatim by falling back to the original descriptor if unsupported.
+        while !decoder.is_empty() {
+            let Ok((field, wire)) = decoder.read_tag() else { return file.to_vec(); };
+            if wire != WIRE_LEN { return file.to_vec(); }
+            let Ok(bytes) = decoder.read_bytes() else { return file.to_vec(); };
+            let value = if field == 3 {
+                names.get(bytes).map(Vec::as_slice).unwrap_or(bytes)
+            } else { bytes };
+            write_varint((u64::from(field) << 3) | u64::from(wire), &mut output);
+            write_varint(value.len() as u64, &mut output);
+            output.extend_from_slice(value);
+        }
+        output
+    }).collect()
+}
+
+fn file_identity(file: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut decoder = Decoder::new(file);
+    let mut name = None;
+    let mut signature = Vec::new();
+    while !decoder.is_empty() {
+        let (field, wire) = decoder.read_tag().ok()?;
+        if wire != WIRE_LEN { return None; }
+        let bytes = decoder.read_bytes().ok()?;
+        if field == 1 {
+            name = Some(bytes.to_vec());
+        } else {
+            write_varint((u64::from(field) << 3) | u64::from(wire), &mut signature);
+            write_varint(bytes.len() as u64, &mut signature);
+            signature.extend_from_slice(bytes);
+        }
+    }
+    Some((name?, signature))
 }
 
 fn collect_descriptors<'a>(input: &'a [u8], out: &mut Vec<&'a [u8]>, depth: usize) {
