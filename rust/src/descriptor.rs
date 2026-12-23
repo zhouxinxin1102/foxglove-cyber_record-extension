@@ -7,7 +7,7 @@
 //! `google.protobuf.FileDescriptorSet` wire format instead, so this module
 //! unwraps and re-wraps the descriptors.
 
-use crate::protobuf::{Decoder, WIRE_LEN};
+use crate::protobuf::{Decoder, WIRE_LEN, WIRE_VARINT};
 
 const MAX_DEPENDENCY_DEPTH: usize = 32;
 
@@ -43,66 +43,113 @@ pub fn proto_desc_to_file_descriptor_set(input: &[u8]) -> Vec<u8> {
     out
 }
 
-// Keep the first definition for duplicate file names. For files that differ
-// only in their path, rewrite imports to the retained path.
+// Deduplicate by package and file name, retaining the first definition.
 fn normalize_files(files: Vec<&[u8]>) -> Vec<Vec<u8>> {
-    use std::collections::BTreeMap;
-    let mut names = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut keys = BTreeSet::new();
     let mut signatures = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+    let mut aliases = BTreeMap::<Vec<u8>, BTreeSet<Vec<u8>>>::new();
     let mut retained = Vec::new();
     for file in files {
-        let Some((name, signature)) = file_identity(file) else {
+        let Some((package, name, signature)) = file_identity(file) else {
             retained.push(file);
             continue;
         };
-        if names.contains_key(&name) {
+        if !keys.insert((package, name.clone())) {
             continue;
         }
-        if let Some(canonical) = signatures.get(&signature) {
-            names.insert(name, canonical.clone());
-        } else {
-            signatures.insert(signature, name.clone());
-            names.insert(name.clone(), name);
+        let canonical = signatures.entry(signature).or_insert_with(|| {
             retained.push(file);
-        }
+            name.clone()
+        });
+        aliases.entry(name).or_default().insert(canonical.clone());
     }
     retained.into_iter().map(|file| {
         let mut decoder = Decoder::new(file);
         let mut output = Vec::new();
-        // Re-encode tags and length-delimited fields; preserve other fields
-        // verbatim by falling back to the original descriptor if unsupported.
         while !decoder.is_empty() {
+            let start = decoder.position();
             let Ok((field, wire)) = decoder.read_tag() else { return file.to_vec(); };
-            if wire != WIRE_LEN { return file.to_vec(); }
-            let Ok(bytes) = decoder.read_bytes() else { return file.to_vec(); };
-            let value = if field == 3 {
-                names.get(bytes).map(Vec::as_slice).unwrap_or(bytes)
-            } else { bytes };
-            write_varint((u64::from(field) << 3) | u64::from(wire), &mut output);
-            write_varint(value.len() as u64, &mut output);
-            output.extend_from_slice(value);
+            if field == 3 && wire == WIRE_LEN {
+                let Ok(bytes) = decoder.read_bytes() else { return file.to_vec(); };
+                let value = aliases.get(bytes)
+                    .filter(|targets| targets.len() == 1)
+                    .and_then(|targets| targets.first())
+                    .map(Vec::as_slice).unwrap_or(bytes);
+                if value != bytes {
+                    write_varint((3 << 3) | u64::from(WIRE_LEN), &mut output);
+                    write_varint(value.len() as u64, &mut output);
+                    output.extend_from_slice(value);
+                    continue;
+                }
+            } else if decoder.skip(wire).is_err() {
+                return file.to_vec();
+            }
+            output.extend_from_slice(&file[start..decoder.position()]);
         }
         output
     }).collect()
 }
 
-fn file_identity(file: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+fn file_identity(file: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let mut decoder = Decoder::new(file);
     let mut name = None;
+    let mut package = Vec::new();
     let mut signature = Vec::new();
     while !decoder.is_empty() {
+        let start = decoder.position();
         let (field, wire) = decoder.read_tag().ok()?;
-        if wire != WIRE_LEN { return None; }
-        let bytes = decoder.read_bytes().ok()?;
-        if field == 1 {
-            name = Some(bytes.to_vec());
-        } else {
-            write_varint((u64::from(field) << 3) | u64::from(wire), &mut signature);
-            write_varint(bytes.len() as u64, &mut signature);
-            signature.extend_from_slice(bytes);
+        match (field, wire) {
+            (1, WIRE_LEN) => {
+                name = Some(decoder.read_bytes().ok()?.to_vec());
+                continue;
+            }
+            (2, WIRE_LEN) => package = decoder.read_bytes().ok()?.to_vec(),
+            _ => decoder.skip(wire).ok()?,
+        }
+        signature.extend_from_slice(&file[start..decoder.position()]);
+    }
+    Some((package, name?, signature))
+}
+
+/// Detect repeated bytes fields in any message in the descriptor set.
+pub(crate) fn has_repeated_bytes(fds: &[u8]) -> bool {
+    scan_children(fds, 1, |file| scan_children(file, 4, |message| {
+        message_has_repeated_bytes(message, 0)
+    }))
+}
+
+fn scan_children(input: &[u8], number: u32, mut predicate: impl FnMut(&[u8]) -> bool) -> bool {
+    let mut decoder = Decoder::new(input);
+    while !decoder.is_empty() {
+        let Ok((field, wire)) = decoder.read_tag() else { break; };
+        if field == number && wire == WIRE_LEN {
+            let Ok(bytes) = decoder.read_bytes() else { break; };
+            if predicate(bytes) { return true; }
+        } else if decoder.skip(wire).is_err() { break; }
+    }
+    false
+}
+
+fn message_has_repeated_bytes(message: &[u8], depth: usize) -> bool {
+    if depth > MAX_DEPENDENCY_DEPTH { return false; }
+    scan_children(message, 2, field_is_repeated_bytes)
+        || scan_children(message, 3, |nested| message_has_repeated_bytes(nested, depth + 1))
+}
+
+fn field_is_repeated_bytes(input: &[u8]) -> bool {
+    let mut decoder = Decoder::new(input);
+    let mut label = 0;
+    let mut kind = 0;
+    while !decoder.is_empty() {
+        let Ok((field, wire)) = decoder.read_tag() else { return false; };
+        match (field, wire) {
+            (4, WIRE_VARINT) => { let Ok(v) = decoder.read_varint() else { return false; }; label = v; }
+            (5, WIRE_VARINT) => { let Ok(v) = decoder.read_varint() else { return false; }; kind = v; }
+            _ => if decoder.skip(wire).is_err() { return false; },
         }
     }
-    Some((name?, signature))
+    label == 3 && kind == 12
 }
 
 fn collect_descriptors<'a>(input: &'a [u8], out: &mut Vec<&'a [u8]>, depth: usize) {
@@ -121,9 +168,7 @@ fn collect_descriptors<'a>(input: &'a [u8], out: &mut Vec<&'a [u8]>, depth: usiz
         match (field, wire) {
             // ProtoDesc.desc
             (1, WIRE_LEN) => {
-                if let Ok(bytes) = decoder.read_bytes()
-                    && looks_like_file_descriptor(bytes)
-                {
+                if let Ok(bytes) = decoder.read_bytes() {
                     descriptors.push(bytes);
                 }
             }
