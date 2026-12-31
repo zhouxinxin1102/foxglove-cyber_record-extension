@@ -5,6 +5,7 @@
 //! seeking directly to the next relevant chunk during playback.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use foxglove_data_loader::{
@@ -13,7 +14,7 @@ use foxglove_data_loader::{
 };
 
 use crate::descriptor::proto_desc_to_file_descriptor_set;
-use crate::record::{self, ChunkInfo, RawMessage, RecordInfo};
+use crate::record::{self, ChunkInfo, ChunkMessages, RecordInfo};
 
 const MESSAGE_ENCODING: &str = "protobuf";
 const SCHEMA_ENCODING: &str = "protobuf";
@@ -30,16 +31,18 @@ pub struct CyberRecordLoader {
     paths: Vec<String>,
     files: Vec<RecordInfo>,
     channels: Vec<ChannelDef>,
+    chunks: Arc<[MergedChunk]>,
 }
 
 impl CyberRecordLoader {
-    fn merged_chunks(&self) -> Vec<MergedChunk> {
+    fn build_merged_chunks(&self) -> Vec<MergedChunk> {
         let mut chunks = Vec::new();
         for (file_index, file) in self.files.iter().enumerate() {
             for chunk in &file.chunks {
                 chunks.push(MergedChunk {
                     file_index,
                     chunk: chunk.clone(),
+                    prefix_end_time: 0,
                 });
             }
         }
@@ -48,9 +51,15 @@ impl CyberRecordLoader {
                 item.chunk.begin_time,
                 item.chunk.end_time,
                 item.file_index,
+                item.chunk.header_offset,
                 item.chunk.body_offset,
             )
         });
+        let mut max_end = 0;
+        for chunk in &mut chunks {
+            max_end = max_end.max(chunk.chunk.end_time);
+            chunk.prefix_end_time = max_end;
+        }
         chunks
     }
 
@@ -75,6 +84,7 @@ impl DataLoader for CyberRecordLoader {
             paths: args.paths,
             files: Vec::new(),
             channels: Vec::new(),
+            chunks: Arc::from([]),
         }
     }
 
@@ -88,7 +98,7 @@ impl DataLoader for CyberRecordLoader {
 
         for path in &self.paths {
             let mut input = reader::open(path);
-            let info = record::read_record(&mut input)
+            let info = record::read_record_metadata(&mut input)
                 .with_context(|| format!("Failed to read Cyber record {path}"))?;
             for warning in &info.warnings {
                 warnings.push(format!("{path}: {warning}"));
@@ -179,6 +189,7 @@ impl DataLoader for CyberRecordLoader {
             .start_time(start_time)
             .end_time(end_time);
 
+        let counts_complete = files.iter().all(|file| file.channel_counts_complete);
         for (index, channel) in channels.iter().enumerate() {
             let channel_id = (index + 1) as u16;
             if channel.has_descriptor && !channel.message_type.is_empty() {
@@ -193,14 +204,17 @@ impl DataLoader for CyberRecordLoader {
                 let linked_channel = linked_schema
                     .add_channel_with_id(channel_id, &channel.name)
                     .ok_or_else(|| anyhow!("Duplicate Foxglove channel id {channel_id}"))?;
-                linked_channel.message_count(channel.message_count);
+                if counts_complete {
+                    linked_channel.message_count(channel.message_count);
+                }
             } else {
                 let linked_channel = builder
                     .add_channel_with_id(channel_id, &channel.name)
                     .ok_or_else(|| anyhow!("Duplicate Foxglove channel id {channel_id}"))?;
-                linked_channel
-                    .message_encoding(MESSAGE_ENCODING)
-                    .message_count(channel.message_count);
+                let linked_channel = linked_channel.message_encoding(MESSAGE_ENCODING);
+                if counts_complete {
+                    linked_channel.message_count(channel.message_count);
+                }
             }
         }
 
@@ -210,14 +224,15 @@ impl DataLoader for CyberRecordLoader {
 
         self.files = files;
         self.channels = channels;
+        self.chunks = self.build_merged_chunks().into();
         Ok(builder.build())
     }
 
     fn create_iter(&mut self, args: MessageIteratorArgs) -> Result<Self::MessageIterator> {
-        let chunks = self.merged_chunks();
+        let chunks = Arc::clone(&self.chunks);
         let start_time = args.start_time.unwrap_or(0);
         let end_time = args.end_time.unwrap_or(u64::MAX);
-        let first_chunk = chunks.partition_point(|chunk| chunk.chunk.end_time < start_time);
+        let first_chunk = chunks.partition_point(|chunk| chunk.prefix_end_time < start_time);
 
         let requested: HashSet<u16> = args.channels.into_iter().collect();
         let (_, ids_by_name) = self.channel_maps();
@@ -226,7 +241,7 @@ impl DataLoader for CyberRecordLoader {
             paths: self.paths.clone(),
             chunks,
             next_chunk: first_chunk,
-            current_messages: Vec::new().into_iter(),
+            current_messages: ChunkMessages::default(),
             start_time,
             end_time,
             requested,
@@ -247,27 +262,35 @@ impl DataLoader for CyberRecordLoader {
             return Ok(Vec::new());
         }
 
-        let chunks = self.merged_chunks();
+        let chunks = Arc::clone(&self.chunks);
         let mut next = chunks.partition_point(|chunk| chunk.chunk.begin_time <= args.time);
         let mut best: HashMap<u16, (u64, Vec<u8>)> = HashMap::new();
         let mut readers: Vec<Option<reader::Reader>> =
             (0..self.paths.len()).map(|_| None).collect();
 
-        while next > 0 && best.len() < wanted.len() {
+        let mut messages = ChunkMessages::default();
+        while next > 0 {
+            if best.len() == wanted.len()
+                && best
+                    .values()
+                    .all(|(time, _)| *time >= chunks[next - 1].prefix_end_time)
+            {
+                break;
+            }
             next -= 1;
             let chunk = &chunks[next];
             // A chunk may contain messages earlier than its begin time only in
             // malformed files; reading it is still safe and cheap enough here.
             let input = open_reader(&mut readers, &self.paths, chunk.file_index)?;
-            let messages = record::read_chunk(input, &chunk.chunk).with_context(|| {
+            messages.load(input, &chunk.chunk).with_context(|| {
                 format!("Failed to read chunk at byte {}", chunk.chunk.body_offset)
             })?;
 
-            for message in messages {
+            while let Some(message) = messages.next_message()? {
                 if message.time > args.time {
                     continue;
                 }
-                let Some(id) = ids_by_name.get(&message.channel_name).copied() else {
+                let Some(id) = ids_by_name.get(message.channel_name.as_ref()).copied() else {
                     continue;
                 };
                 if !wanted.contains_key(&id) {
@@ -275,9 +298,9 @@ impl DataLoader for CyberRecordLoader {
                 }
                 match best.get_mut(&id) {
                     Some((time, _)) if message.time <= *time => {}
-                    Some(slot) => *slot = (message.time, message.data),
+                    Some(slot) => *slot = (message.time, message.data.to_vec()),
                     None => {
-                        best.insert(id, (message.time, message.data));
+                        best.insert(id, (message.time, message.data.to_vec()));
                     }
                 }
             }
@@ -301,13 +324,14 @@ impl DataLoader for CyberRecordLoader {
 struct MergedChunk {
     file_index: usize,
     chunk: ChunkInfo,
+    prefix_end_time: u64,
 }
 
 pub struct CyberMessageIterator {
     paths: Vec<String>,
-    chunks: Vec<MergedChunk>,
+    chunks: Arc<[MergedChunk]>,
     next_chunk: usize,
-    current_messages: std::vec::IntoIter<RawMessage>,
+    current_messages: ChunkMessages,
     start_time: u64,
     end_time: u64,
     requested: HashSet<u16>,
@@ -325,8 +349,16 @@ impl MessageIterator for CyberMessageIterator {
         }
 
         loop {
-            if let Some(raw) = self.current_messages.next() {
-                let Some(channel_id) = self.ids_by_name.get(&raw.channel_name).copied() else {
+            let raw = match self.current_messages.next_message() {
+                Ok(raw) => raw,
+                Err(error) => {
+                    self.finished = true;
+                    return Some(Err(error.into()));
+                }
+            };
+            if let Some(raw) = raw {
+                let Some(channel_id) = self.ids_by_name.get(raw.channel_name.as_ref()).copied()
+                else {
                     continue;
                 };
                 if !self.requested.contains(&channel_id) {
@@ -345,7 +377,7 @@ impl MessageIterator for CyberMessageIterator {
                     channel_id,
                     log_time: raw.time,
                     publish_time: raw.time,
-                    data: raw.data,
+                    data: raw.data.to_vec(),
                 }));
             }
 
@@ -372,10 +404,8 @@ impl MessageIterator for CyberMessageIterator {
                     return Some(Err(error));
                 }
             };
-            match record::read_chunk(input, &chunk.chunk) {
-                Ok(messages) => {
-                    self.current_messages = messages.into_iter();
-                }
+            match self.current_messages.load(input, &chunk.chunk) {
+                Ok(()) => {}
                 Err(error) => {
                     self.finished = true;
                     return Some(Err(anyhow!(
