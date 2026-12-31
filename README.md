@@ -129,6 +129,59 @@ a serialized `FileDescriptorProto` plus recursive dependencies. Foxglove wants
 a standard `google.protobuf.FileDescriptorSet`, so the reader unwraps the
 recursive tree and emits a descriptor set with dependencies first.
 
+## Optional playback time axes (Rust SDK)
+
+The default extension continues to open recordings in recorded-time order without
+the additional scan. The new `timeline` SDK is a second-stage index for hosts
+that want recorded, measured or published time playback. It is not automatically
+enabled in the existing Foxglove data-loader ABI (which provides file paths,
+not a timestamp-rule/axis selection). A future host can run the index build
+in a background worker after fast initialization.
+
+- Configure independent measurement/publish timestamp rules per exact topic or
+  protobuf message type. Rules use protobuf **field numbers**, e.g. path
+  `[1, 2]` for field 2 inside field 1, not byte offsets. No business header
+  names or schema are assumed.
+- Unsigned varint, fixed32/fixed64 integers in ns/us/ms/s, float/double seconds,
+  and a nested seconds/nanoseconds pair are supported. All results are stored as
+  integer nanoseconds; inputs must use a consistent epoch. Floating seconds may
+  have source precision limits. The extractor scans wire tags and skips large
+  length-delimited fields without decoding them, so a Header at the end of a
+  message works too. Singular embedded fields are expected; ambiguous repeated
+  embedded paths are rejected. A custom `TimestampExtractor` can handle other
+  formats or clock conversions.
+- A single scan reads each chunk once to build a compact metadata index (topic,
+  file, payload offset/length and three times). Payloads aren't retained. Once
+  built, choosing another axis only sorts locators in memory; no source rescan
+  is required. `IndexedMessage::read_payload` reads only the selected raw
+  message range from its original file.
+- `TimelineView` gives time bounds, globally ordered inclusive ranges across
+  files and chunks, and per-topic binary-search range/backfill. Equal times are ordered
+  by file order and physical offset. The original times are preserved separately
+  from the playback time.
+- Missing, invalid and unconfigured timestamps are counted separately per
+  topic. The default fallback uses recorded time (without inventing a measured
+  or published value); strict mode excludes missing embedded timestamps. Confirm
+  that timestamp epochs are compatible before mixing recorded and embedded times.
+- `build_with_progress` reports chunk/message progress and supports cancellation;
+  an interrupted build returns no partial index. It does not create its own
+  threads or persist the index to disk.
+
+Try the standalone example with your field-number paths (replace these example
+paths with the actual schema):
+
+```sh
+cargo run --manifest-path rust/Cargo.toml --release --example timeline -- \
+  --axis measured \
+  --measured /camera 1.2 varint-ns \
+  --published /camera 1.3 double-s \
+  --limit 20 --seek-ns 1700000000000000000 recording.record
+```
+
+Add multiple files and multiple `--measured` / `--published` rules as needed.
+Use `--missing exclude` to validate coverage without fallback.
+For a seconds/nanoseconds pair, use `1.2.1:1.2.2 seconds-nanos`.
+
 ## Rust SDK
 
 The parser lives in [`rust/src/record.rs`](rust/src/record.rs) and has no

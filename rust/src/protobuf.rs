@@ -108,6 +108,22 @@ impl<'a> Decoder<'a> {
         Ok(slice)
     }
 
+    pub(crate) fn read_fixed32(&mut self) -> Result<u32> {
+        let start = self.pos;
+        self.advance(4)?;
+        Ok(u32::from_le_bytes(
+            self.bytes[start..self.pos].try_into().unwrap(),
+        ))
+    }
+
+    pub(crate) fn read_fixed64(&mut self) -> Result<u64> {
+        let start = self.pos;
+        self.advance(8)?;
+        Ok(u64::from_le_bytes(
+            self.bytes[start..self.pos].try_into().unwrap(),
+        ))
+    }
+
     /// Read a UTF-8 string, replacing invalid sequences rather than failing.
     /// Topic names in real recordings are UTF-8; being permissive here means a
     /// single malformed name cannot make an entire recording unreadable.
