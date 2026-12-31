@@ -377,6 +377,8 @@ pub struct BorrowedMessage<'a> {
     pub channel_name: std::borrow::Cow<'a, str>,
     pub time: u64,
     pub data: &'a [u8],
+    /// Absolute file offset of the serialized message payload.
+    pub payload_offset: u64,
 }
 
 /// Reusable chunk storage. Only the currently requested message needs a payload
@@ -385,6 +387,7 @@ pub struct BorrowedMessage<'a> {
 pub struct ChunkMessages {
     payload: Vec<u8>,
     position: usize,
+    payload_offset: u64,
 }
 
 impl ChunkMessages {
@@ -414,6 +417,7 @@ impl ChunkMessages {
             .map_err(|_| RecordError::format(format!("cannot allocate {len} bytes for a chunk")))?;
         self.payload.resize(len, 0);
         read_exact_at(reader, section.payload_offset, &mut self.payload)?;
+        self.payload_offset = section.payload_offset;
         Ok(())
     }
 
@@ -424,7 +428,22 @@ impl ChunkMessages {
             if field == 1 && wire == WIRE_LEN {
                 let message = decoder.read_bytes()?;
                 self.position += decoder.position();
-                return parse_message(message).map(Some);
+                let mut parsed = parse_message(message)?;
+                // parse_message returns a slice of this chunk, including empty
+                // payloads. Its offset is the raw message bytes, not a tag.
+                let relative = (parsed.data.as_ptr() as usize)
+                    .checked_sub(self.payload.as_ptr() as usize)
+                    .filter(|offset| {
+                        offset
+                            .checked_add(parsed.data.len())
+                            .is_some_and(|end| end <= self.payload.len())
+                    })
+                    .ok_or_else(|| RecordError::format("message outside chunk payload"))?;
+                parsed.payload_offset = self
+                    .payload_offset
+                    .checked_add(relative as u64)
+                    .ok_or_else(|| RecordError::format("message offset overflow"))?;
+                return Ok(Some(parsed));
             }
             decoder.skip(wire)?;
         }
@@ -962,7 +981,7 @@ fn decode_single_message(
 fn parse_message(payload: &[u8]) -> Result<BorrowedMessage<'_>> {
     let mut channel_name = std::borrow::Cow::Borrowed("");
     let mut time = 0u64;
-    let mut data: &[u8] = &[];
+    let mut data = &payload[payload.len()..];
     let mut decoder = Decoder::new(payload);
     while !decoder.is_empty() {
         let (field, wire) = decoder.read_tag()?;
@@ -977,6 +996,7 @@ fn parse_message(payload: &[u8]) -> Result<BorrowedMessage<'_>> {
         channel_name,
         time,
         data,
+        payload_offset: 0,
     })
 }
 
@@ -1411,6 +1431,133 @@ mod tests {
         assert_eq!(
             read_chunk(&mut eager, &expected.chunks[1]).unwrap()[0].data,
             vec![4, 5]
+        );
+    }
+
+    #[test]
+    fn multi_axis_index_orders_across_files_and_reads_only_selected_payloads() {
+        use crate::timeline::{
+            MissingTime, ScalarEncoding, TimeAxis, TimeUnit, TimelineIndex, TimestampRule,
+            TimestampRules, TopicTimeRules,
+        };
+        use std::collections::HashSet;
+        let channel = |name| FixtureChannel {
+            name,
+            message_type: "test.Camera",
+            proto_desc: proto_desc(),
+        };
+        let mut data_a = Vec::new();
+        bytes_field(9, &vec![0xAB; 2048], &mut data_a);
+        bytes_field(3, &[8, 60, 16, 120], &mut data_a);
+        let mut data_b = Vec::new();
+        bytes_field(3, &[8, 10, 16, 0x82, 1], &mut data_b);
+        let mut data_c = Vec::new();
+        bytes_field(3, &[8, 60, 16, 100], &mut data_c);
+        let file_a = build_record(
+            &[channel("/camera")],
+            &[
+                FixtureChunk {
+                    messages: vec![("/camera", 100, data_a.clone())],
+                },
+                FixtureChunk {
+                    messages: vec![("/camera", 200, data_b.clone())],
+                },
+            ],
+            true,
+        );
+        let file_b = build_record(
+            &[channel("/camera"), channel("/other")],
+            &[FixtureChunk {
+                messages: vec![("/other", 80, vec![]), ("/camera", 150, data_c.clone())],
+            }],
+            false,
+        );
+        let mut readers = [CountingReader::new(file_a), CountingReader::new(file_b)];
+        let infos: Vec<_> = readers
+            .iter_mut()
+            .map(|r| read_record_metadata(r).unwrap())
+            .collect();
+        let mut rules = TimestampRules::default();
+        let rule = |field| TimestampRule::Scalar {
+            path: vec![3, field],
+            encoding: ScalarEncoding::Varint(TimeUnit::Nanoseconds),
+        };
+        rules.by_topic.insert(
+            "/camera".into(),
+            TopicTimeRules {
+                measured: Some(rule(1)),
+                published: Some(rule(2)),
+            },
+        );
+        let mut last_progress = crate::timeline::ScanProgress::default();
+        let index =
+            TimelineIndex::build_with_progress(&mut readers, &infos, &mut rules, |progress| {
+                assert!(progress.chunks_done >= last_progress.chunks_done);
+                assert!(progress.messages_indexed >= last_progress.messages_indexed);
+                last_progress = progress;
+                false
+            })
+            .unwrap();
+        assert_eq!(last_progress.chunks_done, last_progress.total_chunks);
+        assert_eq!(last_progress.messages_indexed, 4);
+        let camera = index.topic_id("/camera").unwrap();
+        let other = index.topic_id("/other").unwrap();
+        let chosen = HashSet::from([camera]);
+        assert_eq!(index.entries().len(), 4);
+        assert_eq!(index.stats(camera).unwrap().measured.valid, 3);
+        assert_eq!(index.stats(other).unwrap().published.unconfigured, 1);
+        let recorded = index.view(TimeAxis::Recorded, MissingTime::UseRecorded);
+        let measured = index.view(TimeAxis::Measured, MissingTime::UseRecorded);
+        let published = index.view(TimeAxis::Published, MissingTime::UseRecorded);
+        let times = |view: &crate::timeline::TimelineView<'_>| {
+            view.range(0, u64::MAX, None)
+                .map(|item| item.playback_time)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(&recorded), [80, 100, 150, 200]);
+        assert_eq!(times(&measured), [10, 60, 60, 80]);
+        assert_eq!(times(&published), [80, 100, 120, 130]);
+        assert_eq!(measured.bounds(), Some((10, 80)));
+        assert_eq!(
+            measured
+                .range(60, 60, Some(&chosen))
+                .map(|item| item.message.file_index)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(measured.range(90, 10, None).count(), 0);
+        assert_eq!(
+            measured
+                .topic_range(camera, 60, 60)
+                .map(|item| item.message.file_index)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(measured.topic_range(other, 0, 60).count(), 0);
+        let backfill = measured.backfill(60, &chosen);
+        assert_eq!(backfill[0].message.recorded, 150);
+        assert_eq!(backfill[0].playback_time, 60);
+        let strict = index.view(TimeAxis::Measured, MissingTime::Exclude);
+        assert_eq!(times(&strict), [10, 60, 60]);
+        assert_eq!(strict.backfill(9, &chosen).len(), 0);
+        // Same immutable locators allow direct payload reads, with no chunk scan.
+        let mut out = Vec::new();
+        for (rec_time, expected) in [(100, data_a), (200, data_b), (150, data_c), (80, vec![])] {
+            let entry = recorded.range(rec_time, rec_time, None).next().unwrap();
+            let before = readers[entry.message.file_index].bytes_read;
+            entry.message.read_payload(&mut readers, &mut out).unwrap();
+            assert_eq!(out, expected);
+            assert_eq!(
+                readers[entry.message.file_index].bytes_read - before,
+                expected.len()
+            );
+        }
+        let err = TimelineIndex::build_with_progress(&mut readers, &infos, &mut rules, |p| {
+            p.messages_indexed >= 1
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, RecordError::Io(error) if error.kind() == std::io::ErrorKind::Interrupted)
         );
     }
 

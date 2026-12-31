@@ -13,6 +13,7 @@
 pub mod descriptor;
 mod protobuf;
 pub mod record;
+pub mod timeline;
 
 #[cfg(target_arch = "wasm32")]
 mod loader;
