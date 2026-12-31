@@ -548,6 +548,27 @@ impl<'a> TimelineView<'a> {
             .map(|&position| self.item(self.order[position]))
     }
 
+    /// Closest message timestamp strictly before current_time on this view's
+    /// axis, for the specified topic only. Equal timestamps are skipped so a
+    /// host seeking by time always moves backwards. None means no previous
+    /// eligible message (including an unknown/empty topic). O(log n) with no I/O.
+    pub fn previous_message_time(&self, topic: TopicId, current_time: u64) -> Option<u64> {
+        let ordered = self.by_topic.get(topic)?;
+        let before = ordered.partition_point(|&position| self.order[position].0 < current_time);
+        let position = *ordered.get(before.checked_sub(1)?)?;
+        Some(self.order[position].0)
+    }
+
+    /// Closest message timestamp strictly after current_time on this view's
+    /// axis, for the specified topic only. Duplicate timestamps are stepped
+    /// over together. None means no next eligible message. O(log n), no I/O.
+    pub fn next_message_time(&self, topic: TopicId, current_time: u64) -> Option<u64> {
+        let ordered = self.by_topic.get(topic)?;
+        let after = ordered.partition_point(|&position| self.order[position].0 <= current_time);
+        let position = *ordered.get(after)?;
+        Some(self.order[position].0)
+    }
+
     /// Latest message at/before target for each requested topic on this same
     /// axis. Equal timestamps choose the last physical record consistently.
     /// Binary search each topic's position list instead of scanning messages.
@@ -663,6 +684,62 @@ mod tests {
             bytes.extend(number.to_le_bytes());
             assert_eq!(float.extract(&bytes), ExtractedTime::Invalid);
         }
+    }
+
+    #[test]
+    fn topic_step_strict_distinct_timestamps_and_boundaries() {
+        let entry =
+            |topic_id, file_index, payload_offset, recorded, measured, published| IndexedMessage {
+                topic_id,
+                file_index,
+                payload_offset,
+                payload_len: 1,
+                recorded,
+                measured,
+                published,
+            };
+        // Physically unordered, multiple files, duplicate times, another topic,
+        // zero and u64::MAX, plus a declared topic with no messages.
+        let index = TimelineIndex {
+            topics: vec!["/target".into(), "/other".into(), "/empty".into()],
+            entries: vec![
+                entry(0, 0, 100, 30, Some(40), Some(20)),
+                entry(0, 1, 200, 10, Some(20), Some(40)),
+                entry(1, 0, 300, 20, Some(25), Some(25)),
+                entry(0, 1, 400, 10, Some(20), Some(40)),
+                entry(0, 0, 500, 0, None, None),
+                entry(0, 1, 600, u64::MAX, None, None),
+            ],
+            ..TimelineIndex::default()
+        };
+        let recorded = index.view(TimeAxis::Recorded, MissingTime::UseRecorded);
+        // No overflow/underflow; skip all duplicate timestamps at current time.
+        assert_eq!(recorded.previous_message_time(0, 0), None);
+        assert_eq!(recorded.next_message_time(0, u64::MAX), None);
+        assert_eq!(recorded.previous_message_time(0, 10), Some(0));
+        assert_eq!(recorded.next_message_time(0, 10), Some(30));
+        assert_eq!(recorded.previous_message_time(0, 20), Some(10));
+        assert_eq!(recorded.next_message_time(0, 20), Some(30));
+        assert_eq!(recorded.next_message_time(0, 30), Some(u64::MAX));
+        assert_eq!(recorded.previous_message_time(0, u64::MAX), Some(30));
+        assert_eq!(recorded.previous_message_time(1, 21), Some(20));
+        assert_eq!(recorded.next_message_time(1, 20), None);
+        for topic in [2, usize::MAX] {
+            assert_eq!(recorded.previous_message_time(topic, u64::MAX), None);
+            assert_eq!(recorded.next_message_time(topic, 0), None);
+        }
+        let measured = index.view(TimeAxis::Measured, MissingTime::Exclude);
+        assert_eq!(measured.next_message_time(0, 0), Some(20));
+        assert_eq!(measured.next_message_time(0, 20), Some(40));
+        assert_eq!(measured.previous_message_time(0, 40), Some(20));
+        assert_eq!(measured.next_message_time(0, 40), None);
+        assert_eq!(measured.previous_message_time(0, 20), None);
+        let fallback = index.view(TimeAxis::Measured, MissingTime::UseRecorded);
+        assert_eq!(fallback.previous_message_time(0, 20), Some(0));
+        assert_eq!(fallback.next_message_time(0, 40), Some(u64::MAX));
+        let published = index.view(TimeAxis::Published, MissingTime::Exclude);
+        assert_eq!(published.next_message_time(0, 20), Some(40));
+        assert_eq!(published.previous_message_time(0, 40), Some(20));
     }
 
     #[test]
