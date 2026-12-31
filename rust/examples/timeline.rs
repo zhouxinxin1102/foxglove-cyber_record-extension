@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut missing = MissingTime::UseRecorded;
     let mut limit = 20;
     let mut seek = None;
+    let mut steps = Vec::new();
     let mut paths = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -93,9 +94,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--limit" => limit = args.next().ok_or("expected row count")?.parse()?,
             "--seek-ns" => seek = Some(args.next().ok_or("expected nanoseconds")?.parse()?),
+            "--step" => {
+                let topic = args.next().ok_or("expected step topic")?;
+                let time: u64 = args.next().ok_or("expected current nanoseconds")?.parse()?;
+                steps.push((topic, time));
+            }
             "--help" => {
                 println!(
-                    "Usage: timeline [--axis recorded|measured|published] [--missing recorded|exclude]\n  [--measured TOPIC FIELD_PATH ENCODING] [--published TOPIC FIELD_PATH ENCODING]\n  [--limit N] [--seek-ns N] FILE.record ...\nEncodings: varint-ns, fixed32-ms, fixed64-ns, double-s, float-s, seconds-nanos (path:path)."
+                    "Usage: timeline [--axis recorded|measured|published] [--missing recorded|exclude]\n  [--measured TOPIC FIELD_PATH ENCODING] [--published TOPIC FIELD_PATH ENCODING]\n  [--limit N] [--seek-ns N] [--step TOPIC TIME_NS] FILE.record ...\nEncodings: varint-ns, fixed32-ms, fixed64-ns, double-s, float-s, seconds-nanos (path:path)."
                 );
                 return Ok(());
             }
@@ -143,6 +149,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for item in view.backfill(target, &(0..index.topics().len()).collect::<HashSet<_>>()) {
             print(item);
         }
+    }
+    for (topic, current) in steps {
+        let id = index
+            .topic_id(&topic)
+            .ok_or_else(|| format!("unknown topic: {topic}"))?;
+        let previous = view.previous_message_time(id, current);
+        let next = view.next_message_time(id, current);
+        println!("step {topic} at {current}: previous={previous:?} next={next:?}");
     }
     Ok(())
 }

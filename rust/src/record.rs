@@ -1534,6 +1534,15 @@ mod tests {
             [0, 1]
         );
         assert_eq!(measured.topic_range(other, 0, 60).count(), 0);
+        // A time-step jumps across files, ignores the other topic and skips
+        // both camera records at the same measured timestamp.
+        assert_eq!(recorded.next_message_time(camera, 100), Some(150));
+        assert_eq!(recorded.previous_message_time(camera, 150), Some(100));
+        assert_eq!(measured.next_message_time(camera, 10), Some(60));
+        assert_eq!(measured.previous_message_time(camera, 60), Some(10));
+        assert_eq!(measured.next_message_time(camera, 60), None);
+        assert_eq!(published.next_message_time(camera, 100), Some(120));
+        assert_eq!(published.previous_message_time(camera, 130), Some(120));
         let backfill = measured.backfill(60, &chosen);
         assert_eq!(backfill[0].message.recorded, 150);
         assert_eq!(backfill[0].playback_time, 60);

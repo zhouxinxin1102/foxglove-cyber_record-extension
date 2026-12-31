@@ -159,6 +159,12 @@ in a background worker after fast initialization.
   files and chunks, and per-topic binary-search range/backfill. Equal times are ordered
   by file order and physical offset. The original times are preserved separately
   from the playback time.
+- Topic-based frame stepping: `TimelineView::previous_message_time(topic_id,
+  current_time)` and `next_message_time` return the nearest strictly earlier
+  or later timestamp on the selected axis, in O(log n) with no payload reads.
+  They respect the view's missing-time policy, skip duplicate timestamps so
+  playback always moves, and return None at either boundary or for an
+  unknown/empty topic. The host can seek its entire player to that timestamp.
 - Missing, invalid and unconfigured timestamps are counted separately per
   topic. The default fallback uses recorded time (without inventing a measured
   or published value); strict mode excludes missing embedded timestamps. Confirm
@@ -180,6 +186,14 @@ cargo run --manifest-path rust/Cargo.toml --release --example timeline -- \
 
 Add multiple files and multiple `--measured` / `--published` rules as needed.
 Use `--missing exclude` to validate coverage without fallback.
+Use `--step TOPIC TIME_NS` (repeatable) to print the previous/next timestamps
+for that topic, e.g.:
+
+```sh
+cargo run --manifest-path rust/Cargo.toml --example timeline -- \
+  --axis recorded --limit 0 --step /demo/point 1700000000500000000 test-data/demo.record
+```
+
 For a seconds/nanoseconds pair, use `1.2.1:1.2.2 seconds-nanos`.
 
 ## Rust SDK
