@@ -68,6 +68,7 @@ pub struct ChannelInfo {
 #[derive(Debug, Clone, Default)]
 pub struct ChunkInfo {
     pub header_offset: u64,
+    /// Section header offset; zero means resolve lazily from header_offset.
     pub body_offset: u64,
     pub body_size: u64,
     pub begin_time: u64,
@@ -83,6 +84,8 @@ pub struct RecordInfo {
     pub channels: Vec<ChannelInfo>,
     pub chunks: Vec<ChunkInfo>,
     pub warnings: Vec<String>,
+    /// Whether per-channel message counts are known (not just estimates).
+    pub channel_counts_complete: bool,
 }
 
 impl RecordInfo {
@@ -202,6 +205,17 @@ struct ParsedIndex {
 /// index and does not scan chunk bodies; for interrupted or index-less files it
 /// scans sections and counts messages.
 pub fn read_record<R: Read + Seek>(reader: &mut R) -> Result<RecordInfo> {
+    read_record_impl(reader, false)
+}
+
+/// Playback initialization: use cached index metadata and defer chunk body reads.
+/// For unindexed files, skip bodies with usable chunk headers; recover metadata
+/// from malformed/headerless chunks only when necessary.
+pub fn read_record_metadata<R: Read + Seek>(reader: &mut R) -> Result<RecordInfo> {
+    read_record_impl(reader, true)
+}
+
+fn read_record_impl<R: Read + Seek>(reader: &mut R, metadata_only: bool) -> Result<RecordInfo> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     if file_len < FIRST_SECTION_OFFSET {
         return Err(RecordError::truncated(
@@ -243,6 +257,7 @@ pub fn read_record<R: Read + Seek>(reader: &mut R) -> Result<RecordInfo> {
 
     let mut channels: Vec<ChannelInfo>;
     let mut chunks: Vec<ChunkInfo>;
+    let mut channel_counts_complete = true;
     let indexed = if header.is_complete && header.index_position > 0 {
         match read_index(reader, file_len, &header) {
             Ok(index) => {
@@ -278,6 +293,25 @@ pub fn read_record<R: Read + Seek>(reader: &mut R) -> Result<RecordInfo> {
         let expected_chunks = index.chunk_headers.len();
         chunks = Vec::with_capacity(expected_chunks);
         for (position, cache) in index.chunk_headers {
+            // The index already contains time bounds and counts. Defer the
+            // random reads of the corresponding section headers to playback.
+            if metadata_only
+                && position >= FIRST_SECTION_OFFSET
+                && position < header.index_position
+                && cache.message_number > 0
+                && cache.begin_time <= cache.end_time
+                && (cache.end_time != 0 || header.end_time == 0)
+            {
+                chunks.push(ChunkInfo {
+                    header_offset: position,
+                    body_offset: 0,
+                    body_size: 0,
+                    begin_time: cache.begin_time,
+                    end_time: cache.end_time,
+                    message_count: cache.message_number,
+                });
+                continue;
+            }
             match read_chunk_info(reader, file_len, position, cache) {
                 Ok(chunk) => chunks.push(chunk),
                 Err(error) => {
@@ -290,18 +324,37 @@ pub fn read_record<R: Read + Seek>(reader: &mut R) -> Result<RecordInfo> {
             }
         }
         if chunks.len() != expected_chunks {
-            let (scanned_channels, scanned_chunks) =
-                scan_sections(reader, file_len, &mut warnings)?;
+            let (scanned_channels, scanned_chunks, counts_complete) =
+                scan_sections(reader, file_len, &mut warnings, metadata_only)?;
+            channel_counts_complete = counts_complete;
             channels = scanned_channels;
             chunks = scanned_chunks;
         }
     } else {
-        let (scanned_channels, scanned_chunks) = scan_sections(reader, file_len, &mut warnings)?;
+        let (scanned_channels, scanned_chunks, counts_complete) =
+            scan_sections(reader, file_len, &mut warnings, metadata_only)?;
+        channel_counts_complete = counts_complete;
         channels = scanned_channels;
         chunks = scanned_chunks;
     }
 
-    chunks.sort_by_key(|chunk| (chunk.begin_time, chunk.end_time, chunk.body_offset));
+    // If declarations are missing, recover channel names from message bodies
+    // just as the exhaustive reader does. Normal recordings declare channels.
+    if !channel_counts_complete
+        && (channels.is_empty() || (channels.len() as u64) < header.channel_number)
+    {
+        (channels, chunks, channel_counts_complete) =
+            scan_sections(reader, file_len, &mut warnings, false)?;
+    }
+
+    chunks.sort_by_key(|chunk| {
+        (
+            chunk.begin_time,
+            chunk.end_time,
+            chunk.header_offset,
+            chunk.body_offset,
+        )
+    });
 
     if chunks.is_empty() && header.message_number > 0 {
         warnings.push(format!(
@@ -315,28 +368,83 @@ pub fn read_record<R: Read + Seek>(reader: &mut R) -> Result<RecordInfo> {
         channels,
         chunks,
         warnings,
+        channel_counts_complete,
     })
 }
 
-/// Read and decode all messages from one chunk body.
-pub fn read_chunk<R: Read + Seek>(reader: &mut R, chunk: &ChunkInfo) -> Result<Vec<RawMessage>> {
-    let file_len = reader.seek(SeekFrom::End(0))?;
-    let section = read_section(reader, chunk.body_offset, file_len)?;
-    if section.section_type != SECTION_CHUNK_BODY {
-        return Err(RecordError::format(format!(
-            "expected SECTION_CHUNK_BODY (2) at byte {}, found section type {}",
-            chunk.body_offset, section.section_type
-        )));
+/// A borrowed message; the data is still serialized protobuf bytes.
+pub struct BorrowedMessage<'a> {
+    pub channel_name: std::borrow::Cow<'a, str>,
+    pub time: u64,
+    pub data: &'a [u8],
+}
+
+/// Reusable chunk storage. Only the currently requested message needs a payload
+/// allocation. The cursor skips length-delimited fields without decoding them.
+#[derive(Default)]
+pub struct ChunkMessages {
+    payload: Vec<u8>,
+    position: usize,
+}
+
+impl ChunkMessages {
+    pub fn load<R: Read + Seek>(&mut self, reader: &mut R, chunk: &ChunkInfo) -> Result<()> {
+        self.position = 0;
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        let body_offset = if chunk.body_offset == 0 {
+            let header = read_section(reader, chunk.header_offset, file_len)?;
+            if header.section_type != SECTION_CHUNK_HEADER {
+                return Err(RecordError::format("expected chunk header"));
+            }
+            header.payload_offset + header.size
+        } else {
+            chunk.body_offset
+        };
+        let section = read_section(reader, body_offset, file_len)?;
+        if section.section_type != SECTION_CHUNK_BODY {
+            return Err(RecordError::format(format!(
+                "expected SECTION_CHUNK_BODY (2) at byte {body_offset}, found {}",
+                section.section_type
+            )));
+        }
+        let len = usize::try_from(section.size)
+            .map_err(|_| RecordError::format("chunk is too large for this platform"))?;
+        self.payload
+            .try_reserve_exact(len.saturating_sub(self.payload.len()))
+            .map_err(|_| RecordError::format(format!("cannot allocate {len} bytes for a chunk")))?;
+        self.payload.resize(len, 0);
+        read_exact_at(reader, section.payload_offset, &mut self.payload)?;
+        Ok(())
     }
-    let payload = read_payload_vec(reader, section, file_len)?;
+
+    pub fn next_message(&mut self) -> Result<Option<BorrowedMessage<'_>>> {
+        let mut decoder = Decoder::new(&self.payload[self.position..]);
+        while !decoder.is_empty() {
+            let (field, wire) = decoder.read_tag()?;
+            if field == 1 && wire == WIRE_LEN {
+                let message = decoder.read_bytes()?;
+                self.position += decoder.position();
+                return parse_message(message).map(Some);
+            }
+            decoder.skip(wire)?;
+        }
+        self.position = self.payload.len();
+        Ok(None)
+    }
+}
+
+/// Read and decode all messages from one chunk body (native SDK convenience).
+pub fn read_chunk<R: Read + Seek>(reader: &mut R, chunk: &ChunkInfo) -> Result<Vec<RawMessage>> {
+    let mut cursor = ChunkMessages::default();
+    cursor.load(reader, chunk)?;
     let mut messages = Vec::new();
-    decode_chunk_body(&payload, |channel_name, time, data| {
+    while let Some(message) = cursor.next_message()? {
         messages.push(RawMessage {
-            channel_name: channel_name.to_string(),
-            time,
-            data: data.to_vec(),
+            channel_name: message.channel_name.into_owned(),
+            time: message.time,
+            data: message.data.to_vec(),
         });
-    })?;
+    }
     Ok(messages)
 }
 
@@ -412,11 +520,16 @@ fn scan_sections<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
     warnings: &mut Vec<String>,
-) -> Result<(Vec<ChannelInfo>, Vec<ChunkInfo>)> {
-    warnings.push(
+    metadata_only: bool,
+) -> Result<(Vec<ChannelInfo>, Vec<ChunkInfo>, bool)> {
+    warnings.push(if metadata_only {
+        "Record has no usable index; scanning section metadata, deferring message bodies"
+            .to_string()
+    } else {
         "Record has no usable index; scanned every section to build the channel and chunk list"
-            .to_string(),
-    );
+            .to_string()
+    });
+    let mut counts_complete = true;
 
     let mut channels: BTreeMap<String, ChannelInfo> = BTreeMap::new();
     let mut chunks = Vec::new();
@@ -461,7 +574,7 @@ fn scan_sections<R: Read + Seek>(
                     }
                 };
                 match parse_chunk_header(&payload) {
-                    Ok(header) => pending_header = Some((header, section.payload_offset)),
+                    Ok(header) => pending_header = Some((header, offset)),
                     Err(error) => {
                         pending_header = None;
                         warnings.push(format!(
@@ -471,6 +584,25 @@ fn scan_sections<R: Read + Seek>(
                 }
             }
             SECTION_CHUNK_BODY => {
+                if metadata_only
+                    && let Some((header, header_offset)) = pending_header.as_ref()
+                    && header.message_number > 0
+                    && header.begin_time <= header.end_time
+                    && header.end_time != 0
+                {
+                    chunks.push(ChunkInfo {
+                        header_offset: *header_offset,
+                        body_offset: offset,
+                        body_size: section.size,
+                        begin_time: header.begin_time,
+                        end_time: header.end_time,
+                        message_count: header.message_number,
+                    });
+                    pending_header = None;
+                    counts_complete = false;
+                    offset = section.payload_offset + section.size;
+                    continue 'sections;
+                }
                 let payload = match read_payload_vec(reader, section, file_len) {
                     Ok(payload) => payload,
                     Err(error) => {
@@ -524,7 +656,7 @@ fn scan_sections<R: Read + Seek>(
 
                 chunks.push(ChunkInfo {
                     header_offset,
-                    body_offset: section.payload_offset,
+                    body_offset: offset,
                     body_size: section.size,
                     begin_time,
                     end_time,
@@ -553,7 +685,7 @@ fn scan_sections<R: Read + Seek>(
         }
     }
 
-    Ok((channels.into_values().collect(), chunks))
+    Ok((channels.into_values().collect(), chunks, counts_complete))
 }
 
 fn read_section<R: Read + Seek>(reader: &mut R, offset: u64, file_len: u64) -> Result<Section> {
@@ -822,23 +954,30 @@ fn decode_single_message(
     payload: &[u8],
     on_message: &mut impl FnMut(&str, u64, &[u8]),
 ) -> Result<()> {
-    let mut channel_name = String::new();
+    let message = parse_message(payload)?;
+    on_message(&message.channel_name, message.time, message.data);
+    Ok(())
+}
+
+fn parse_message(payload: &[u8]) -> Result<BorrowedMessage<'_>> {
+    let mut channel_name = std::borrow::Cow::Borrowed("");
     let mut time = 0u64;
     let mut data: &[u8] = &[];
-
     let mut decoder = Decoder::new(payload);
     while !decoder.is_empty() {
         let (field, wire) = decoder.read_tag()?;
         match (field, wire) {
-            (1, WIRE_LEN) => channel_name = decoder.read_string()?,
+            (1, WIRE_LEN) => channel_name = String::from_utf8_lossy(decoder.read_bytes()?),
             (2, WIRE_VARINT) => time = decoder.read_varint()?,
             (3, WIRE_LEN) => data = decoder.read_bytes()?,
             _ => decoder.skip(wire)?,
         }
     }
-
-    on_message(&channel_name, time, data);
-    Ok(())
+    Ok(BorrowedMessage {
+        channel_name,
+        time,
+        data,
+    })
 }
 
 #[cfg(test)]
@@ -1135,6 +1274,144 @@ mod tests {
         assert_eq!(messages[0].data, vec![1, 2, 3]);
         assert_eq!(messages[1].channel_name, "/image");
         assert_eq!(messages[1].data, vec![4, 5, 6, 7]);
+    }
+
+    /// Counts physical reads independently of seeks; no timing-sensitive assertions.
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        bytes_read: usize,
+        reads: usize,
+    }
+
+    impl CountingReader {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                inner: Cursor::new(bytes),
+                bytes_read: 0,
+                reads: 0,
+            }
+        }
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.reads += 1;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for CountingReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn indexed_metadata_defers_chunk_header_reads() {
+        let bytes = fixture();
+        let mut eager = CountingReader::new(bytes.clone());
+        let expected = read_record(&mut eager).unwrap();
+        let mut lazy = CountingReader::new(bytes);
+        let info = read_record_metadata(&mut lazy).unwrap();
+        assert!(
+            lazy.reads < eager.reads,
+            "lazy {} eager {}",
+            lazy.reads,
+            eager.reads
+        );
+        assert!(lazy.bytes_read < eager.bytes_read);
+        println!(
+            "indexed init: {} reads / {} bytes -> {} reads / {} bytes",
+            eager.reads, eager.bytes_read, lazy.reads, lazy.bytes_read
+        );
+        assert!(info.channel_counts_complete);
+        assert_eq!(info.start_time(), expected.start_time());
+        assert_eq!(info.end_time(), expected.end_time());
+        assert_eq!(info.chunks.len(), expected.chunks.len());
+        assert!(info.chunks.iter().all(|chunk| chunk.body_offset == 0));
+        for (lazy_chunk, eager_chunk) in info.chunks.iter().zip(&expected.chunks) {
+            assert_eq!(
+                read_chunk(&mut lazy, lazy_chunk).unwrap(),
+                read_chunk(&mut eager, eager_chunk).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_metadata_skips_large_unsubscribed_payload_and_retains_seek_offsets() {
+        let large_size = 8 * 1024 * 1024;
+        let bytes = build_record(
+            &[
+                FixtureChannel {
+                    name: "/chassis",
+                    message_type: "test.Chassis",
+                    proto_desc: proto_desc(),
+                },
+                FixtureChannel {
+                    name: "/image",
+                    message_type: "test.Image",
+                    proto_desc: proto_desc(),
+                },
+            ],
+            &[
+                FixtureChunk {
+                    messages: vec![
+                        ("/image", 42, vec![7; large_size]),
+                        ("/chassis", 43, vec![1, 2, 3]),
+                    ],
+                },
+                FixtureChunk {
+                    messages: vec![("/chassis", 50, vec![4, 5])],
+                },
+            ],
+            false,
+        );
+        let mut eager = CountingReader::new(bytes.clone());
+        let expected = read_record(&mut eager).unwrap();
+        let mut lazy = CountingReader::new(bytes);
+        let info = read_record_metadata(&mut lazy).unwrap();
+        assert!(!info.channel_counts_complete);
+        assert_eq!(info.channels.len(), 2);
+        assert_eq!(info.start_time(), expected.start_time());
+        assert_eq!(info.end_time(), expected.end_time());
+        assert_eq!(info.chunks.len(), 2);
+        assert!(eager.bytes_read >= large_size);
+        println!(
+            "unindexed init: {} bytes -> {} bytes",
+            eager.bytes_read, lazy.bytes_read
+        );
+        assert!(
+            lazy.bytes_read < 4096,
+            "read {} bytes during metadata scan",
+            lazy.bytes_read
+        );
+        for (lazy_chunk, eager_chunk) in info.chunks.iter().zip(&expected.chunks) {
+            assert_eq!(lazy_chunk.body_offset, eager_chunk.body_offset);
+        }
+        let mut cursor = ChunkMessages::default();
+        cursor.load(&mut lazy, &info.chunks[0]).unwrap();
+        let base = cursor.payload.as_ptr() as usize;
+        let capacity = cursor.payload.capacity();
+        let message = cursor.next_message().unwrap().unwrap();
+        assert_eq!(message.channel_name, "/image");
+        assert_eq!(message.data.len(), large_size);
+        // Borrowed payload points into the reusable chunk, not another allocation.
+        assert!((base..base + capacity).contains(&(message.data.as_ptr() as usize)));
+        let message = cursor.next_message().unwrap().unwrap();
+        assert_eq!(message.channel_name, "/chassis");
+        assert_eq!(message.data, &[1, 2, 3]);
+        assert!(cursor.next_message().unwrap().is_none());
+        cursor.load(&mut lazy, &info.chunks[1]).unwrap();
+        assert_eq!(cursor.payload.as_ptr() as usize, base);
+        assert_eq!(cursor.next_message().unwrap().unwrap().data, &[4, 5]);
+        assert!(cursor.next_message().unwrap().is_none());
+        // The exhaustive SDK path must also return correct body offsets.
+        assert_eq!(
+            read_chunk(&mut eager, &expected.chunks[1]).unwrap()[0].data,
+            vec![4, 5]
+        );
     }
 
     #[test]

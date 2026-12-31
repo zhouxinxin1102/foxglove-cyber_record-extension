@@ -109,7 +109,20 @@ i64 payload_size
 The first section is a `Header` protobuf, padded so the next section begins at
 byte `16 + 2048 = 2064`. Subsequent sections are channels, chunk headers, chunk
 bodies, and (for completed files) an index. The reader uses the index when it is
-available and otherwise scans sections, counting messages per channel.
+available and defers reading chunk headers and message payloads until playback
+when the index contains usable metadata. For unindexed files the data loader
+scans section headers and channel descriptors, skips chunk bodies with usable
+time/count metadata, and leaves per-channel counts unspecified until known.
+Damaged or missing metadata falls back to the exhaustive scan. The native SDK's
+`read_record` retains exhaustive recovery and exact per-channel counts.
+
+During playback and seek, the loader reuses one chunk buffer per iterator or
+backfill operation. It reads the outer record protobuf's topic, timestamp, and
+length-delimited payload as a borrowed slice, filters before allocating a
+message payload, and returns raw protobuf bytes for the host to decode. This
+avoids materializing every message in a chunk (including unsubscribed camera
+data). It does not yet provide per-message random access on disk: a requested
+chunk is still read as a whole.
 
 Channel schema bytes in a Cyber record are an `apollo.cyber.proto.ProtoDesc`:
 a serialized `FileDescriptorProto` plus recursive dependencies. Foxglove wants
